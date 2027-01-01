@@ -213,3 +213,10 @@ label.mini{font-size:11.5px;color:var(--ink2);display:inline-flex;align-items:ce
 .steps2 .ar{color:var(--ink3);font-size:10px}
 .steps2 .sep{margin-left:auto;font-size:10.5px;color:var(--ink3);font-family:var(--mono)}
 .steps2 .warn1{color:var(--warn)}
+
+#batch{padding:10px 14px;border-top:1px solid var(--line);font-size:13px}
+#batch summary{cursor:pointer}
+#batch .row{gap:6px;flex-wrap:wrap}
+#queueItems{padding-left:24px;max-height:210px;overflow:auto}
+#queueItems li{overflow-wrap:anywhere;margin:6px 0}
+#queueItems button{margin-left:8px}
