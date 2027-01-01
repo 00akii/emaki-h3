@@ -550,9 +550,11 @@
   };
 
   async function generate(seedOverride) {
+    if (busy || $("btnGen").disabled) return;
     if (!state.projName) return toast("作品を選んでください", "warn");
     if (state.mode === "B" && !$("bPlace").value.trim() && !$("bMotion").value.trim()) return toast("場所と動きのどちらかは書いてください", "warn");
     if (!(await confirmCloud("プロンプト生成に LLM を使います（自動修復で最大3回）"))) return;
+    if (busy || $("btnGen").disabled) return;
     resetSteps(); $("log").textContent = "待機中"; startTimer(); $("btnGen").disabled = true;
     setStep("llm", "now"); log(state.cloud ? "クラウド LLM へ接続" : "LM Studio を確認…"); await loadGpu();
     try {
@@ -627,11 +629,70 @@
 
   // ---------- 段4: 生成投入・進捗・結果 ----------
   state.job = null; state.jobData = null; state.resultJob = null; state.lastGenParams = null;
-  let jobTimer = null, logShown = 0;
-  const fmtMin = (s) => s == null ? "—" : (s >= 60 ? Math.floor(s / 60) + "分" + String(Math.round(s % 60)).padStart(2, "0") + "秒" : Math.round(s) + "秒");
-  const setBusy = (on) => { ["btnPreview", "btnFinal", "btnGen", "btnAgain", "btnAgainSeed", "btnAgainRand", "btnToFinal"].forEach(id => { if ($(id)) $(id).disabled = on; }); $("btnCancel").style.display = on ? "" : "none"; };
+  let jobTimer = null, logShown = 0, pollVersion = 0;
+  let busy = false, draining = false, sending = null;
+  const waiting = [];
 
-  async function startGeneration(mode, extra = {}) {
+  function showQueue(message) {
+    if (message !== undefined) $("queueStatus").textContent = message;
+    $("batchCount").textContent = waiting.length ? "（待ち " + waiting.length + " 件）" : "";
+    $("queueStart").disabled = busy || draining || !waiting.length;
+    $("queuePause").disabled = !draining;
+    $("queueItems").replaceChildren(...waiting.map((item, i) => {
+      const row = document.createElement("li"), remove = document.createElement("button");
+      const label = item.mode === "preview" ? "プレビュー" : "本番";
+      row.textContent = item.project + " · " + label + " · seed " + item.seed + " · " + item.prompt.slice(0, 60);
+      row.title = item.prompt;
+      remove.className = "btn sec sm"; remove.textContent = "削除";
+      remove.disabled = item === sending;
+      remove.onclick = () => { waiting.splice(i, 1); showQueue(); };
+      row.appendChild(remove);
+      return row;
+    }));
+  }
+
+  function pauseQueue(reason) {
+    draining = false;
+    showQueue(reason);
+  }
+
+  function runNext() {
+    if (!draining || busy) return;
+    if (!waiting.length) return pauseQueue("予約した生成が完了しました");
+    sending = waiting[0];
+    showQueue("順番に生成しています");
+    submitGeneration(sending);
+  }
+
+  function enqueue(mode) {
+    const item = generationParams(mode);
+    if (!item) return;
+    waiting.push(item);
+    showQueue(waiting.length === 1 && !draining ? "" : undefined);
+  }
+  $("queuePreview").onclick = () => enqueue("preview");
+  $("queueFinal").onclick = () => enqueue("final");
+  $("queueStart").onclick = () => {
+    if (busy || draining || !waiting.length) return;
+    if ($("btnGen").disabled) return toast("プロンプト生成の終了を待ってください", "warn");
+    draining = true;
+    runNext();
+  };
+  $("queuePause").onclick = () => pauseQueue("次の予約から一時停止します");
+  window.addEventListener("beforeunload", e => {
+    if (waiting.length) { e.preventDefault(); e.returnValue = ""; }
+  });
+  const fmtMin = (s) => s == null ? "—" : (s >= 60 ? Math.floor(s / 60) + "分" + String(Math.round(s % 60)).padStart(2, "0") + "秒" : Math.round(s) + "秒");
+  function setBusy(on) {
+    busy = on;
+    showQueue();
+    for (const id of ["btnRetry", "btnPreview", "btnFinal", "btnGen", "btnAgain", "btnAgainSeed", "btnAgainRand", "btnToFinal"]) {
+      if ($(id)) $(id).disabled = on;
+    }
+    $("btnCancel").style.display = on ? "" : "none";
+  }
+
+  function generationParams(mode, extra = {}) {
     // extra に prompt/images/… があれば（「もう一度」「本番へ」）それを使う。無ければ画面の値
     const p = extra.prompt != null ? extra.prompt : $("promptBox").value; if (!p.trim()) return toast("プロンプトが空です。先に生成するか、履歴から呼び出してください", "warn");
     if (!state.projName && !extra.project) return toast("作品を選んでください", "warn");
@@ -639,10 +700,24 @@
     const body = Object.assign({ project: state.projName, prompt: p, mode, seed: readSeed(), duration: parseInt($("duration").value), ratio: $("ratio").value,
       images: [...state.images], videos: [...state.videos], shot_id: $("shotId").textContent, h3_mode: state.h3mode, brief: state.mode === "B" ? fields() : { mode: state.mode, ...fields() } }, extra);
     delete body.force;
+    return body;
+  }
+
+  function startGeneration(mode, extra = {}) {
+    if (busy || $("btnGen").disabled) return;
+    const body = generationParams(mode, extra);
+    if (body) return submitGeneration(body);
+  }
+
+  async function submitGeneration(body) {
+    const { mode } = body;
+    state.job = null;
     resetSteps(); $("log").textContent = "待機中"; logShown = 0; $("progStep").textContent = ""; startTimer(); setBusy(true);
     setStep("gpu", "now"); log(mode === "preview" ? "プレビュー生成を投入（608×352）" : "本番生成を投入（1344×768）");
     try {
       const r = await api("/api/generate", { method: "POST", body: JSON.stringify(body) });
+      if (!r?.job_id) throw new Error("ジョブの受付を確認できません");
+      if (sending) { waiting.shift(); sending = null; showQueue(); }
       state.job = r.job_id; state.lastGenParams = body;
       log("ジョブ " + r.job_id + " · " + r.params.width + "×" + r.params.height + " · " + r.params.length + "f · seed " + r.params.seed + " · 目安 " + r.eta_minutes + "分", "ok");
       $("resSub").textContent = (mode === "preview" ? "プレビュー" : "本番") + " 生成中…";
@@ -651,31 +726,42 @@
       stopTimer(); setBusy(false); setStep("gpu", "bad");
       if (e.need_confirm) {
         log("確認待ち: " + e.reason, "warn");
-        if (confirm(e.reason + "\n（" + ((e.raw || []).join(", ")) + "）\n\nそれでも本番を投入しますか？")) return startGeneration(mode, Object.assign({}, extra, { allow_raw: true }));
+        if (!body.allow_raw && confirm(e.reason + "\n（" + ((e.raw || []).join(", ")) + "）\n\nそれでも本番を投入しますか？")) return submitGeneration({ ...body, allow_raw: true });
+        if (sending) { sending = null; pauseQueue("確認待ちのため停止しました"); }
         return;
+      }
+      if (sending) {
+        sending = null;
+        pauseQueue("投入を停止しました。再開前に「過去のジョブ」で重複がないか確認してください。");
       }
       log("投入できない: " + e.message, "bad"); toast("投入できない: " + e.message, "bad");
     }
   }
   const _api = api;
   async function pollJob() {
-    clearInterval(jobTimer);
+    clearTimeout(jobTimer);
+    const version = ++pollVersion, id = state.job;
     const tick = async () => {
-      if (!state.job) return;
-      let j; try { j = await _api("/api/jobs/" + state.job); } catch (e) { return; }
+      let j;
+      try { j = await _api("/api/jobs/" + id); } catch (_) { /* 状態取得だけ再試行 */ }
+      if (version !== pollVersion || state.job !== id) return;
+      if (!j || !["done", "error", "cancelled"].includes(j.state)) jobTimer = setTimeout(tick, 2000);
+      if (!j) return;
       state.jobData = j;
       (j.log || []).slice(logShown).forEach(l => { if (!/^step \d+\/\d+$/.test(l.msg)) log("[" + String(Math.floor(l.t / 60)).padStart(2, "0") + ":" + String(Math.floor(l.t % 60)).padStart(2, "0") + "] " + l.msg, l.kind || ""); });
       logShown = (j.log || []).length;
       const pr = j.progress || {};
       if (pr.max) $("progStep").textContent = "step " + pr.value + "/" + pr.max + (pr.node ? " · " + pr.node : ""); else if (pr.node) $("progStep").textContent = pr.node;
       if (["submitted", "running", "inspecting"].includes(j.state)) { setStep("gpu", "done"); setStep("comfy", "now"); }
-      if (j.state === "done") { clearInterval(jobTimer); stopTimer(); setBusy(false); setStep("comfy", "done"); $("progStep").textContent = "完了"; renderResult(j); toast("生成が終わりました（" + fmtMin(j.result && j.result.gen_seconds) + "）"); loadGpu(); }
-      else if (j.state === "error") { clearInterval(jobTimer); stopTimer(); setBusy(false); setStep("comfy", "bad"); $("progStep").textContent = "失敗"; toast("生成に失敗: " + (j.error || ""), "bad"); $("resSub").textContent = "失敗: " + (j.error || "").slice(0, 80); loadGpu(); }
-      else if (j.state === "cancelled") { clearInterval(jobTimer); stopTimer(); setBusy(false); setStep("comfy", "bad"); $("progStep").textContent = "中止"; toast("中止しました", "warn"); $("resSub").textContent = "中止"; loadGpu(); }
+      if (j.state === "done") { stopTimer(); setBusy(false); setStep("comfy", "done"); $("progStep").textContent = "完了"; renderResult(j); toast("生成が終わりました（" + fmtMin(j.result && j.result.gen_seconds) + "）"); loadGpu(); }
+      else if (j.state === "error") { stopTimer(); setBusy(false); setStep("comfy", "bad"); $("progStep").textContent = "失敗"; toast("生成に失敗: " + (j.error || ""), "bad"); $("resSub").textContent = "失敗: " + (j.error || "").slice(0, 80); loadGpu(); }
+      else if (j.state === "cancelled") { stopTimer(); setBusy(false); setStep("comfy", "bad"); $("progStep").textContent = "中止"; toast("中止しました", "warn"); $("resSub").textContent = "中止"; loadGpu(); }
+      if (draining && j.state === "done") runNext();
+      if (draining && ["error", "cancelled"].includes(j.state)) pauseQueue("残りの予約を一時停止しました");
     };
-    await tick(); jobTimer = setInterval(tick, 2000);
+    await tick();
   }
-  $("btnCancel").onclick = async () => { if (!state.job) return; if (!confirm("生成を中止しますか？")) return; try { await api("/api/jobs/" + state.job + "/cancel", { method: "POST" }); log("中止を要求", "warn"); } catch (e) { toast("中止できない: " + e.message, "bad"); } };
+  $("btnCancel").onclick = async () => { if (!state.job) return; if (!confirm("生成を中止しますか？")) return; if (draining) pauseQueue("残りの予約を一時停止しました"); try { await api("/api/jobs/" + state.job + "/cancel", { method: "POST" }); log("中止を要求", "warn"); } catch (e) { toast("中止できない: " + e.message, "bad"); } };
   $("btnPreview").onclick = () => startGeneration("preview");
   $("btnFinal").onclick = () => startGeneration("final");
 
@@ -731,13 +817,13 @@
       const p = jb.params || {}; const ins = (jb.result && jb.result.inspect) || {};
       const row = document.createElement("div"); row.className = "jrow";
       row.innerHTML = `<div><div class="id">${esc(jb.id)}<small>${esc(p.project || "")} · ${esc(p.shot_id || "")} · ${p.mode === "final" ? "本番" : "プレビュー"} · ${p.width || ""}×${p.height || ""} · ${p.length || ""}f · seed ${p.seed ?? ""}</small></div><div class="hint" style="margin:2px 0 0">${jb.state === "done" ? esc((ins.mbps != null ? ins.mbps + " Mbps · " : "") + (ins.audio ? ins.audio.mean_db + " dB · " : "") + fmtMin(jb.result && jb.result.gen_seconds)) : esc(jb.error || "")}</div></div><span class="st ${esc(jb.state)}">${esc(jb.state)}</span>`;
-      row.onclick = async () => { if (jb.state === "done") { const full = await api("/api/jobs/" + jb.id); renderResult(full); close("mdJobs"); } else if (["running", "submitted", "inspecting", "unloading", "queued"].includes(jb.state)) { state.job = jb.id; logShown = 0; $("log").textContent = "待機中"; startTimer(); setBusy(true); pollJob(); close("mdJobs"); } else toast("この状態のジョブには結果がありません", "warn"); };
+      row.onclick = async () => { if (jb.state === "done") { const full = await api("/api/jobs/" + jb.id); renderResult(full); close("mdJobs"); } else if (["running", "submitted", "inspecting", "unloading", "queued"].includes(jb.state)) { if (busy) return; state.job = jb.id; logShown = 0; $("log").textContent = "待機中"; startTimer(); setBusy(true); pollJob(); close("mdJobs"); } else toast("この状態のジョブには結果がありません", "warn"); };
       list.appendChild(row);
     });
   }
   $("btnJobs").onclick = async () => { open("mdJobs"); await loadJobs(); };
   // 起動時に実行中のジョブがあれば追従する
-  async function resumeActiveJob() { try { const j = await api("/api/jobs"); if (j.active) { state.job = j.active; logShown = 0; startTimer(); setBusy(true); log("実行中のジョブに再接続: " + j.active); pollJob(); } } catch (_) {} }
+  async function resumeActiveJob() { try { const j = await api("/api/jobs"); if (j.active && !busy && !draining) { state.job = j.active; logShown = 0; startTimer(); setBusy(true); log("実行中のジョブに再接続: " + j.active); pollJob(); } } catch (_) {} }
 
   // ---------- 段6b: 切り抜き（SAM3） ----------
   state.cut = { session: null, dets: [], sel: new Set(), image: null, source: "raw" };

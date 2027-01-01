@@ -149,6 +149,18 @@
       <button class="btn sec" id="btnPreview" title="ComfyUI に投入（LM Studio を降ろしてから）">プレビュー生成 <span class="t" id="etaPreview">608×352 · 2.5〜7分</span></button>
       <button class="btn acc" id="btnFinal" title="ComfyUI に投入（LM Studio を降ろしてから）">本番生成 <span class="t" id="etaFinal">1344×768 · 約16分</span></button>
     </div>
+    <details id="batch">
+      <summary>順番に生成する <span id="batchCount"></span></summary>
+      <p class="sub">追加時のプロンプト・素材・設定で生成します。予約はこのタブだけに残ります。完了まで閉じたり再読み込みしたりしないでください。</p>
+      <div class="row">
+        <button class="btn sec sm" id="queuePreview">プレビューを追加</button>
+        <button class="btn sec sm" id="queueFinal">本番を追加</button>
+        <button class="btn acc sm" id="queueStart" disabled>順番に開始</button>
+        <button class="btn sec sm" id="queuePause" disabled>次から一時停止</button>
+      </div>
+      <p class="sub" id="queueStatus" role="status"></p>
+      <ol id="queueItems"></ol>
+    </details>
   </div>
 
   <div class="card">
